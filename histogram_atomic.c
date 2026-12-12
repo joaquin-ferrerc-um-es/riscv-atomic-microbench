@@ -10,17 +10,30 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <getopt.h>
+#include <setjmp.h>
+#include <signal.h>
 
 /*
- * Histograma atomico para RISC-V con 5 variantes de suma:
+ * Histograma atomico para RISC-V con 10 variantes de suma:
  *   1: entera,         amoadd.w
  *   2: entera,         CAS implementado con lr/sc (el add queda FUERA del bucle lr/sc)
  *   3: entera,         add DENTRO del bucle lr/sc
  *   4: punto flotante, CAS implementado con lr/sc (el fadd queda FUERA del bucle lr/sc)
  *   5: punto flotante, fadd DENTRO del bucle lr/sc
+ *   6: entera,         __atomic_fetch_add       (codigo generado por el compilador)
+ *   7: entera,         __atomic_compare_exchange (idem)
+ *   8: punto flotante, __atomic_compare_exchange (idem)
+ *   9: entera,         como la 2 pero con amocas.w en lugar de lr/sc
+ *  10: punto flotante, como la 4 pero con amocas.w en lugar de lr/sc
  *
- * Uso: ./histogram_atomic -t <hilos> -v <version 1..5> [-n ops] [-b bins]
+ * Las versiones 9 y 10 necesitan una CPU con la extension Zacas. Si no la tiene, el
+ * programa lo detecta y termina con un error (codigo 3) sin medir nada.
+ * Ojo: si se compila con Zacas en -march, los CAS de las versiones 7 y 8 tambien pasan a
+ * ser amocas (lo decide el compilador). Las versiones 1-5 no cambian.
+ *
+ * Uso: ./histogram_atomic -t <hilos> -v <version 1..10> [-n ops] [-b bins]
  *                         [-r] [-p <pinning>] [-w <ventana>] [-l]
+ *      ./histogram_atomic -z
  *
  *   -r  Cuenta reintentos (sc.w fallidos / CAS fallidos). Sin -r se ejecutan bucles
  *       distintos que NO contienen ninguna instruccion de conteo. La eleccion se hace
@@ -38,20 +51,23 @@
  *       N en {0,1,2,4,8,16,32,64}. Son N-1 'addi nw,nw,1' y un 'addi nw,nw,-(N-1)',
  *       de modo que el valor final no cambia y el sc depende de toda la cadena.
  *
- *   -l  Solo versiones CAS (2 y 4). El primer load de cada intento (el que lee el valor
+ *   -l  Solo versiones CAS (2, 4, 9 y 10). El primer load de cada intento (el que lee el valor
  *       antiguo antes de calcular el nuevo) se hace con lr.w en lugar de un load normal:
  *         normal:  load -> (f)add -> lr -> bne -> sc
  *         -l:      lr   -> (f)add -> lr -> bne -> sc
  *       El primer lr no tiene sc asociado; su reserva se descarta al ejecutar el segundo
  *       lr. Sirve para estudiar en que estado de coherencia (compartido o exclusivo)
  *       trae la linea el lr, comparando tiempos y reintentos con y sin -l.
+ *       En las versiones 9 y 10 la secuencia es  lr -> (f)add -> amocas.
+ *
+ *   -z  Solo comprueba si la CPU ejecuta amocas.w y termina: codigo 0 = si, 3 = no.
  */
 
 #define MAX_THREADS     256
 #define CACHELINE       64
 #define DEFAULT_OPS     (32 * 1024)
 #define DEFAULT_BINS    1
-#define NUM_VERSIONS    8
+#define NUM_VERSIONS    10
 
 static const char *version_names[NUM_VERSIONS + 1] = {
     "",
@@ -64,6 +80,9 @@ static const char *version_names[NUM_VERSIONS + 1] = {
     "cc_int_fetch_add",
     "cc_int_cas",
     "cc_float_cas",
+    /* 9-10: CAS con amocas.w (extension Zacas) */
+    "int_cas_amocas",
+    "float_cas_amocas",
 };
 
 static const int allowed_win[] = {0, 1, 2, 4, 8, 16, 32, 64};
@@ -133,6 +152,48 @@ static inline uint32_t cas_w(uint32_t *addr, uint32_t expected, uint32_t desired
         : [addr] "r"(addr), [des] "r"(desired)
         : "memory");
     return (uint32_t)old;
+}
+
+/* CAS de 32 bits con amocas.w (Zacas). Misma interfaz que cas_w. amocas compara los 32
+ * bits bajos de rd con la memoria, escribe 'desired' si coinciden y deja en rd el valor
+ * observado; no puede fallar de forma espuria, asi que no lleva bucle interno.
+ * Si el compilador no conoce Zacas se emite la misma instruccion codificada a mano:
+ * opcode AMO, funct3=010 (.w), funct5=00101 con aq=rl=1 -> funct7=0x17. */
+#if defined(__riscv_zacas)
+#define AMOCAS_W_ASM "amocas.w.aqrl %[old], %[des], (%[addr]) \n\t"
+#else
+#define AMOCAS_W_ASM ".insn r 0x2f, 0x2, 0x17, %[old], %[addr], %[des] \n\t"
+#endif
+static inline uint32_t cas_w_amocas(uint32_t *addr, uint32_t expected, uint32_t desired) {
+    uint64_t old = expected;
+    asm volatile(AMOCAS_W_ASM
+                 : [old] "+r"(old)
+                 : [addr] "r"(addr), [des] "r"(desired)
+                 : "memory");
+    return (uint32_t)old;
+}
+
+/* Comprueba si la CPU ejecuta amocas.w: la prueba (un CAS con exito y otro fallido) y
+ * captura SIGILL. No depende de que el kernel anuncie la extension. */
+static sigjmp_buf zacas_jmp;
+static void on_sigill(int sig) { (void)sig; siglongjmp(zacas_jmp, 1); }
+
+static int cpu_has_zacas(void) {
+    struct sigaction sa, prev;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_sigill;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGILL, &sa, &prev);
+    volatile int ok = 0;
+    if (sigsetjmp(zacas_jmp, 1) == 0) {
+        static uint32_t x = 5;
+        x = 5;
+        int hit  = cas_w_amocas(&x, 5, 7) == 5 && x == 7;
+        int miss = cas_w_amocas(&x, 5, 9) == 7 && x == 7;
+        ok = hit && miss;
+    }
+    sigaction(SIGILL, &prev, NULL);
+    return ok;
 }
 
 /* Primer load como LR (opcion -l): lr.w sin sc asociado. Devuelve el valor leido.
@@ -296,6 +357,36 @@ static inline uint64_t lrsc_add_float_cnt(uint32_t *addr, float inc) {
     default: L(F64); break;                                                    \
     }
 
+/* Bucles CAS, compartidos por lr/sc (v2, v4) y amocas (v9, v10): CAS es la primitiva. */
+#define INT_CAS_LOOP(CNT, FLR, CAS)                                            \
+    for (long i = 0; i < n; ++i)                                               \
+        for (int j = 0; j < nb; ++j) {                                         \
+            uint32_t *p = &bins[j];                                            \
+            for (;;) {                                                         \
+                uint32_t old = (FLR) ? lr_w(p)                                 \
+                                     : __atomic_load_n(p, __ATOMIC_RELAXED);   \
+                if (CAS(p, old, old + 1) == old) break;                        \
+                if (CNT) ++retries;                                            \
+            }                                                                  \
+        }
+
+#define FLOAT_CAS_LOOP(CNT, FLR, CAS)                                          \
+    for (long i = 0; i < n; ++i)                                               \
+        for (int j = 0; j < nb; ++j) {                                         \
+            uint32_t *p = &bins[j];                                            \
+            for (;;) {                                                         \
+                uint32_t ob = (FLR) ? lr_w(p)                                  \
+                                    : __atomic_load_n(p, __ATOMIC_RELAXED);    \
+                float f;                                                       \
+                memcpy(&f, &ob, sizeof f);                                     \
+                f += 1.0f;                                                     \
+                uint32_t nbits;                                                \
+                memcpy(&nbits, &f, sizeof nbits);                              \
+                if (CAS(p, ob, nbits) == ob) break;                            \
+                if (CNT) ++retries;                                            \
+            }                                                                  \
+        }
+
 /* Cuerpo de cada version. 'CNT' y 'FLR' son constantes (0/1) en cada expansion. */
 #define BODY(CNT, FLR)                                                          \
     do {                                                                       \
@@ -306,15 +397,7 @@ static inline uint64_t lrsc_add_float_cnt(uint32_t *addr, float inc) {
                     amo_add_w(&bins[j], 1);                                    \
             break;                                                             \
         case 2:                                                                \
-            for (long i = 0; i < n; ++i)                                       \
-                for (int j = 0; j < nb; ++j) {                                 \
-                    uint32_t *p = &bins[j];                                    \
-                    for (;;) {                                                 \
-                        uint32_t old = (FLR) ? lr_w(p) : __atomic_load_n(p, __ATOMIC_RELAXED);   \
-                        if (cas_w(p, old, old + 1) == old) break;              \
-                        if (CNT) ++retries;                                    \
-                    }                                                          \
-                }                                                              \
+            INT_CAS_LOOP(CNT, FLR, cas_w);                                     \
             break;                                                             \
         case 3:                                                                \
             if (CNT) {                                                         \
@@ -330,20 +413,7 @@ static inline uint64_t lrsc_add_float_cnt(uint32_t *addr, float inc) {
             }                                                                  \
             break;                                                             \
         case 4:                                                                \
-            for (long i = 0; i < n; ++i)                                       \
-                for (int j = 0; j < nb; ++j) {                                 \
-                    uint32_t *p = &bins[j];                                    \
-                    for (;;) {                                                 \
-                        uint32_t ob = (FLR) ? lr_w(p) : __atomic_load_n(p, __ATOMIC_RELAXED);    \
-                        float f;                                               \
-                        memcpy(&f, &ob, sizeof f);                             \
-                        f += 1.0f;                                             \
-                        uint32_t nbits;                                        \
-                        memcpy(&nbits, &f, sizeof nbits);                      \
-                        if (cas_w(p, ob, nbits) == ob) break;                  \
-                        if (CNT) ++retries;                                    \
-                    }                                                          \
-                }                                                              \
+            FLOAT_CAS_LOOP(CNT, FLR, cas_w);                                   \
             break;                                                             \
         case 5:                                                                \
             for (long i = 0; i < n; ++i)                                       \
@@ -380,6 +450,12 @@ static inline uint64_t lrsc_add_float_cnt(uint32_t *addr, float inc) {
                         if (CNT) ++retries;                                    \
                     } while (1);                                               \
                 }                                                              \
+            break;                                                             \
+        case 9:                                                                \
+            INT_CAS_LOOP(CNT, FLR, cas_w_amocas);                              \
+            break;                                                             \
+        case 10:                                                               \
+            FLOAT_CAS_LOOP(CNT, FLR, cas_w_amocas);                            \
             break;                                                             \
         }                                                                      \
     } while (0)
@@ -453,6 +529,7 @@ static int build_pin(const char *spec, long ncpu) {
 static void usage(const char *p) {
     fprintf(stderr,
         "Uso: %s -t <hilos> -v <version> [-n ops_por_hilo] [-b bins] [-r] [-p pin] [-w N] [-l]\n"
+        "     %s -z\n"
         "  -t  numero de hilos\n"
         "  -v  version de suma:\n"
         "        1 = entera, amoadd\n"
@@ -460,20 +537,26 @@ static void usage(const char *p) {
         "        3 = entera, add dentro del bucle lr/sc\n"
         "        4 = float,  CAS (lr/sc)\n"
         "        5 = float,  fadd dentro del bucle lr/sc\n"
+        "        6 = entera, __atomic_fetch_add (compilador)\n"
+        "        7 = entera, CAS __atomic_compare_exchange (compilador)\n"
+        "        8 = float,  CAS __atomic_compare_exchange (compilador)\n"
+        "        9 = entera, CAS (amocas, requiere Zacas)\n"
+        "       10 = float,  CAS (amocas, requiere Zacas)\n"
         "  -n  operaciones por hilo (defecto %d)\n"
         "  -b  numero de bins del histograma (defecto %d)\n"
         "  -r  contar reintentos (por defecto NO se cuentan)\n"
         "  -p  pinning: seq (defecto) | alt | lista de CPUs separada por ':' (ej. 0:4:1:5)\n"
         "  -w  solo v3: N instrucciones enteras entre lr y sc, N en {0,1,2,4,8,16,32,64}\n"
-        "  -l  solo v2 y v4 (CAS): el primer load de cada intento se hace con lr.w\n",
-        p, DEFAULT_OPS, DEFAULT_BINS);
+        "  -l  solo v2, v4, v9 y v10 (CAS): el primer load de cada intento se hace con lr.w\n"
+        "  -z  comprobar si la CPU ejecuta amocas (Zacas) y salir: codigo 0 = si, 3 = no\n",
+        p, p, DEFAULT_OPS, DEFAULT_BINS);
 }
 
 int main(int argc, char **argv) {
     int num_threads = 1;
     int opt;
 
-    while ((opt = getopt(argc, argv, "t:v:n:b:rp:w:lh")) != -1) {
+    while ((opt = getopt(argc, argv, "t:v:n:b:rp:w:lzh")) != -1) {
         switch (opt) {
         case 't': num_threads = atoi(optarg); break;
         case 'v': version = atoi(optarg); break;
@@ -483,6 +566,11 @@ int main(int argc, char **argv) {
         case 'p': pin_spec = optarg; break;
         case 'w': win = atoi(optarg); win_given = 1; break;
         case 'l': first_lr = 1; break;
+        case 'z': {
+            int z = cpu_has_zacas();
+            printf("zacas=%d\n", z);
+            return z ? 0 : 3;
+        }
         default:  usage(argv[0]); return 1;
         }
     }
@@ -506,9 +594,13 @@ int main(int argc, char **argv) {
         win = 0;
     }
 
-    if (first_lr && version != 2 && version != 4) {
-        fprintf(stderr, "Aviso: -l solo afecta a las versiones 2 y 4; se ignora\n");
+    if (first_lr && version != 2 && version != 4 && version != 9 && version != 10) {
+        fprintf(stderr, "Aviso: -l solo afecta a las versiones 2, 4, 9 y 10; se ignora\n");
         first_lr = 0;
+    }
+    if (version >= 9 && !cpu_has_zacas()) {
+        fprintf(stderr, "La version %d usa amocas y esta CPU no tiene la extension Zacas\n", version);
+        return 3;
     }
 
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
@@ -569,7 +661,7 @@ int main(int argc, char **argv) {
     uint64_t expected = (uint64_t)num_threads * (uint64_t)ops_per_thread;
     int ok = 1;
     for (int j = 0; j < num_bins; ++j) {
-        if (version <= 3 || version == 6 || version == 7) {
+        if (version <= 3 || version == 6 || version == 7 || version == 9) {
             if ((uint64_t)bins[j] != (expected & 0xFFFFFFFFULL)) ok = 0;
         } else {
             float f;
@@ -585,7 +677,7 @@ int main(int argc, char **argv) {
     char rbuf[32] = "NA";
     if (count_retries) snprintf(rbuf, sizeof rbuf, "%lu", (unsigned long)retries);
 
-    /* Nombre de la configuracion: v3 con ventana > 0 lleva +wN; v2/v4 con -l llevan +lrld */
+    /* Nombre de la configuracion: v3 con ventana > 0 lleva +wN; las CAS con -l llevan +lrld */
     char vname[64];
     if (version == 3 && win > 0)
         snprintf(vname, sizeof vname, "%s+w%d", version_names[version], win);
