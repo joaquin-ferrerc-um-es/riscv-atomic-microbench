@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # Compila histogram_atomic.c en la placa RISC-V y ejecuta todas las combinaciones
-# hilos (1..MAXT) x configuraciones (versiones 1..8; la v3 admite varias ventanas).
+# hilos (hasta MAXT) x configuraciones (versiones 1..8; la v3 admite varias ventanas).
+# Sin argumentos ejecuta el barrido completo: los dos compiladores, COUNT=1, los dos
+# pinnings (seq y alt), todas las ventanas de WINDOWS y las CAS con y sin lr inicial.
+#
+# Todo lo generado va a $OUTDIR (defecto: output) y al final se comprime en $OUTDIR.zip:
+#   output/binaries   ejecutables              (histogram_atomic_<cc>)
+#   output/asm        ensamblador generado     (histogram_atomic_<cc>.s)
+#   output/results    CSV
+# Los ficheros de una ejecucion anterior con el mismo nombre se sobrescriben; el resto
+# se conserva (y entra en el zip). Para separar ejecuciones usa otro OUTDIR.
+#
 # Imprime tablas y genera tres CSV:
 #   - $CSV          : una fila por ejecucion (datos crudos, con todos los outliers)
 #   - $SUMMARY_CSV  : una fila por (hilos, configuracion) con media filtrada, mediana...
@@ -10,6 +20,7 @@
 #   - $RETRIES_OP_WIDE_CSV : reintentos por operacion (reintentos / (hilos*OPS)), formato ancho
 #
 # Variables de entorno opcionales:
+#   OUTDIR      directorio de salida       (defecto: output)
 #   COMPILERS   compiladores a probar      (defecto: "gcc clang")
 #                 el barrido completo se hace con CADA compilador (los que no esten
 #                 instalados se saltan con un aviso). Cada uno genera sus CSV con el
@@ -21,19 +32,21 @@
 #                 el compilador solo afecta al codigo que las rodea; las 6-8 son las que
 #                 realmente muestran diferencias de generacion de codigo. 0 = solo 1-5.
 #   CFLAGS      flags de compilacion       (defecto: -O2 -pthread)   [hace falta -O2]
-#   MAXT        maximo de hilos            (defecto: 8)
-#   REPS        repeticiones               (defecto: 5)
+#   MAXT        maximo de hilos            (defecto: numero de cores)
+#                 de 1 en 1 hasta 16 y luego potencias de 2 hasta MAXT, que siempre se
+#                 incluye. Ej. con 64 cores: 1..16 32 64; con 40: 1..16 32 40
+#   REPS        repeticiones               (defecto: 10)
 #   OPS         operaciones por hilo       (defecto: 32768)
 #   BINS        bins del histograma        (defecto: 1)
-#   COUNT       1 = contar reintentos (-r) (defecto: 0)
-#   PIN         pinning: seq | alt | lista (defecto: seq)   ej. PIN=0:4:1:5:2:6:3:7
+#   COUNT       1 = contar reintentos (-r) (defecto: 1)
+#   PIN         pinning: seq | alt | lista (defecto: "seq alt")   ej. PIN=0:4:1:5:2:6:3:7
 #                 se pueden dar VARIOS separados por espacios: PIN="seq alt". Se ejecuta
 #                 el barrido completo para cada uno y cada pinning genera sus propios CSV
 #                 con el sufijo _<pin> (los ':' pasan a '-'), p.ej. results_alt.csv
-#   WINDOWS     ventanas para la v3        (defecto: "0")   ej. WINDOWS="0 8 32"
+#   WINDOWS     ventanas para la v3        (defecto: "0 8 16 32")
 #                 cada valor N>0 mete N instrucciones enteras entre lr y sc y
 #                 aparece como una columna extra "int_add_in_lrsc+wN"
-#   FIRSTLR     para las versiones CAS (2 y 4)       (defecto: "0")   ej. FIRSTLR="0 1"
+#   FIRSTLR     para las versiones CAS (2 y 4)       (defecto: "0 1")
 #                 1 = el primer load de cada intento se hace con lr.w (opcion -l);
 #                 con "0 1" se ejecutan ambas variantes y la lr aparece como columna
 #                 extra "...+lrld"
@@ -45,8 +58,7 @@
 #               (fraccion; defecto: 0.02 = 2%). Evita descartar valores casi iguales
 #               cuando la dispersion es diminuta. 0 = sin minimo.
 #   CSV, SUMMARY_CSV, WIDE_CSV, RETRIES_WIDE_CSV, RETRIES_OP_WIDE_CSV   ficheros de salida
-#
-# Tambien se guarda el ensamblador generado: histogram_atomic_<cc>.s
+#               (un nombre sin directorio se guarda en $OUTDIR/results)
 #
 # Nota: con COUNT=1 el programa ejecuta la variante con conteo; para medir tiempos
 # "limpios" usa COUNT=0.
@@ -57,14 +69,14 @@ cd "$(dirname "$0")"
 COMPILERS=${COMPILERS:-"gcc clang"}
 COMPILER_GEN=${COMPILER_GEN:-1}
 CFLAGS=${CFLAGS:-"-O2 -pthread"}
-MAXT=${MAXT:-8}
-REPS=${REPS:-5}
+MAXT=${MAXT:-$(nproc)}
+REPS=${REPS:-10}
 OPS=${OPS:-32768}
 BINS=${BINS:-1}
-COUNT=${COUNT:-0}
-PIN=${PIN:-seq}
-WINDOWS=${WINDOWS:-0}
-FIRSTLR=${FIRSTLR:-0}
+COUNT=${COUNT:-1}
+PIN=${PIN:-"seq alt"}
+WINDOWS=${WINDOWS:-"0 8 16 32"}
+FIRSTLR=${FIRSTLR:-"0 1"}
 OUTLIERS=${OUTLIERS:-iqr}
 IQR_K=${IQR_K:-1.5}
 MIN_DEV=${MIN_DEV:-0.02}
@@ -73,6 +85,31 @@ SUMMARY_CSV=${SUMMARY_CSV:-summary.csv}
 WIDE_CSV=${WIDE_CSV:-summary_wide.csv}
 RETRIES_WIDE_CSV=${RETRIES_WIDE_CSV:-summary_retries_wide.csv}
 RETRIES_OP_WIDE_CSV=${RETRIES_OP_WIDE_CSV:-summary_retries_op_wide.csv}
+
+# --- directorios de salida ------------------------------------------------------------
+OUTDIR=${OUTDIR:-output}
+OUTDIR=${OUTDIR%/}
+BINDIR=$OUTDIR/binaries
+ASMDIR=$OUTDIR/asm
+RESDIR=$OUTDIR/results
+mkdir -p "$BINDIR" "$ASMDIR" "$RESDIR" || exit 1
+for var in CSV SUMMARY_CSV WIDE_CSV RETRIES_WIDE_CSV RETRIES_OP_WIDE_CSV; do
+    [[ "${!var}" == */* ]] || printf -v "$var" '%s' "$RESDIR/${!var}"
+done
+
+# Comprime $OUTDIR en $OUTDIR.zip (con python3 si no hay zip instalado)
+make_zip() {
+    local parent name
+    parent=$(dirname "$OUTDIR"); name=$(basename "$OUTDIR")
+    (
+        cd "$parent" || exit 1
+        rm -f "$name.zip"      # zip anadiria al fichero existente
+        if command -v zip >/dev/null 2>&1; then zip -qr "$name.zip" "$name"
+        else python3 -m zipfile -c "$name.zip" "$name"; fi
+    ) || { echo "Error: no se ha podido crear $OUTDIR.zip" >&2; return 1; }
+    echo
+    echo ">> Todo comprimido en: $OUTDIR.zip"
+}
 
 # --- varios compiladores: una ejecucion completa por cada uno ------------------------
 if [[ -z "${_BENCH_CHILD:-}" ]]; then
@@ -105,18 +142,18 @@ if [[ -z "${_BENCH_CHILD:-}" ]]; then
                 cn=${c##*/}
                 f1="${SUMMARY_CSV%.csv}_$base$tag.csv"
                 f2="${SUMMARY_CSV%.csv}_$cn$tag.csv"
-                out="compare_${cn}_vs_${base}$tag.csv"
+                out="$RESDIR/compare_${cn}_vs_${base}$tag.csv"
                 [[ -s "$f1" && -s "$f2" ]] || continue
                 awk -F',' -v a="$base" -v b="$cn" -v out="$out" -v pin="$P" '
                 FNR == 1 { next }
                 FILENAME == ARGV[1] { m1[$1 SUBSEP $3] = $7; ver[$3] = $2; if (!($3 in seen)) { seen[$3] = 1; order[++nc] = $3 }
-                                      if ($1 > maxt) maxt = $1; next }
+                                      if (!($1 in seent)) { seent[$1] = 1; T[++nt] = $1 }; next }
                 { m2[$1 SUBSEP $3] = $7 }
                 END {
                     print "threads,version,version_name,mean_ms_" a ",mean_ms_" b ",ratio_" b "_over_" a > out
-                    for (t = 1; t <= maxt; t++)
+                    for (ti = 1; ti <= nt; ti++)
                         for (c = 1; c <= nc; c++) {
-                            k = t SUBSEP order[c]
+                            t = T[ti]; k = t SUBSEP order[c]
                             if ((k in m1) && (k in m2) && m1[k] > 0)
                                 printf "%d,%d,%s,%.6f,%.6f,%.4f\n", t, ver[order[c]], order[c], m1[k], m2[k], m2[k] / m1[k] > out
                         }
@@ -124,7 +161,8 @@ if [[ -z "${_BENCH_CHILD:-}" ]]; then
                     printf "%-6s", "Hilos"
                     for (c = 1; c <= nc; c++) printf " | %-24s", substr("V" ver[order[c]] " " order[c], 1, 24)
                     printf "\n"
-                    for (t = 1; t <= maxt; t++) {
+                    for (ti = 1; ti <= nt; ti++) {
+                        t = T[ti]
                         printf "%-6d", t
                         for (c = 1; c <= nc; c++) {
                             k = t SUBSEP order[c]
@@ -138,9 +176,10 @@ if [[ -z "${_BENCH_CHILD:-}" ]]; then
             done
         done
     fi
+    make_zip || exit 1
     exit 0
 fi
-BIN=./histogram_atomic_${CCNAME:-$(basename "$CC")}
+BIN=$BINDIR/histogram_atomic_${CCNAME:-$(basename "$CC")}
 
 # --- varios pinnings: una ejecucion completa por cada uno, con CSV propios ---------
 read -r -a PINS <<< "$PIN"
@@ -168,13 +207,19 @@ echo ">> Compilando: $CC $CFLAGS -o $BIN $SRC -lm"
 # shellcheck disable=SC2086
 $CC $CFLAGS -o "$BIN" "$SRC" -lm || { echo "Error de compilacion"; exit 1; }
 # shellcheck disable=SC2086
-$CC $CFLAGS -S -o "${BIN}.s" "$SRC" 2>/dev/null || true
+$CC $CFLAGS -S -o "$ASMDIR/${BIN##*/}.s" "$SRC" 2>/dev/null || true
 
 NCPU=$(nproc)
 if (( MAXT > NCPU )); then
     echo "Aviso: MAXT=$MAXT > $NCPU cores online, se limita a $NCPU"
     MAXT=$NCPU
 fi
+
+# Hilos a probar: de 1 en 1 hasta 16, despues potencias de 2 y, por ultimo, MAXT
+THREADS=()
+for (( t = 1; t <= MAXT && t <= 16; t++ )); do THREADS+=("$t"); done
+for (( t = 32; t < MAXT; t *= 2 )); do THREADS+=("$t"); done
+(( MAXT > 16 )) && THREADS+=("$MAXT")
 
 # Configuraciones "version:ventana:firstlr". Solo la v3 recorre WINDOWS y solo las
 # CAS (v2 y v4) recorren FIRSTLR.
@@ -204,14 +249,15 @@ for cfg in "${CFGS[@]}"; do
     fi
 done
 
+echo ">> hilos=[${THREADS[*]}]"
 echo ">> pin=$PIN  count=$COUNT  windows(v3)=[$WINDOWS]  firstlr(v2,v4)=[$FIRSTLR]  reps=$REPS  outliers=$OUTLIERS"
 
 echo "version,version_name,window,pin,threads,rep,ops_per_thread,bins,roi_s,retries,ok" > "$CSV"
 
-total=$(( MAXT * ${#CFGS[@]} * REPS ))
+total=$(( ${#THREADS[@]} * ${#CFGS[@]} * REPS ))
 n=0
 nfail=0
-for t in $(seq 1 "$MAXT"); do
+for t in "${THREADS[@]}"; do
     for cfg in "${CFGS[@]}"; do
         IFS=: read -r v w f <<< "$cfg"
         WFLAG=""; [[ $v == 3 ]] && WFLAG="-w $w"
@@ -242,7 +288,7 @@ echo
 # Columnas del CSV: 1=version 2=name 3=window 4=pin 5=threads 6=rep 7=ops 8=bins
 #                   9=roi_s 10=retries 11=ok
 awk -F',' -v mode="$OUTLIERS" -v K="$IQR_K" -v mindev="$MIN_DEV" -v reps="$REPS" \
-    -v ops="$OPS" -v nbins="$BINS" -v pin="$PIN" -v count="$COUNT" \
+    -v ops="$OPS" -v nbins="$BINS" -v pin="$PIN" -v count="$COUNT" -v tlist="${THREADS[*]}" \
     -v sumcsv="$SUMMARY_CSV" -v widecsv="$WIDE_CSV" \
     -v rwide="$RETRIES_WIDE_CSV" -v rpwide="$RETRIES_OP_WIDE_CSV" '
 function sort_arr(a, n,    i, j, x) {          # insercion; sin depender de gawk
@@ -272,7 +318,6 @@ NR == 1 { next }
     val[k, c] = $9 * 1000                      # ms
     if ($10 != "NA" && $10 != "") { rc = ++rcnt[k]; rval[k, rc] = $10 + 0 }
     if ($11 != 1) bad[k] = 1
-    if ($5 > maxt) maxt = $5
 }
 END {
     print "threads,version,version_name,window,n,kept,mean_ms,median_ms,std_ms,min_ms,max_ms,retries_median,retries_per_op,ok" > sumcsv
@@ -291,7 +336,9 @@ END {
     }
 
     anyret = 0
-    for (t = 1; t <= maxt; t++) {
+    nt = split(tlist, T, " ")                  # hilos probados, en orden
+    for (ti = 1; ti <= nt; ti++) {
+        t = T[ti]
         printf "%d", t > widecsv
         if (count == 1) { printf "%d", t > rwide; printf "%d", t > rpwide }
         for (c = 1; c <= ncfg; c++) {
@@ -359,14 +406,15 @@ END {
         print_table(1)
     }
 }
-function print_table(retmode,    t, c, k, cell, line) {
+function print_table(retmode,    ti, t, c, k, cell, line) {
     printf "%-6s", "Hilos"
     for (c = 1; c <= ncfg; c++) printf " | %-24s", substr(label[c], 1, 24)
     printf "\n"
     line = "------"
     for (c = 1; c <= ncfg; c++) line = line "-+-------------------------"
     print line
-    for (t = 1; t <= maxt; t++) {
+    for (ti = 1; ti <= nt; ti++) {
+        t = T[ti]
         printf "%-6d", t
         for (c = 1; c <= ncfg; c++) {
             k = t SUBSEP order[c]
